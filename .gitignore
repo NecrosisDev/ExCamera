@@ -1,0 +1,31 @@
+/build/
+/build/_cpp_tests/
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.zip
+__pycache__/
+.claude/
+/.venv/
+/.vs/
+/.vscode/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+
+# Local-only research inputs and toolchains; never package or commit them.
+/game/
+/reference/
+/.tools/
+
+# Decoded game shaders (tools/extract_game_shaders.py): the game's own, never committed
+game-shaders/
+
+# Local build dependencies and scratch
+/_scratch/
+/openxr-sdk/
+/toolkit-src/

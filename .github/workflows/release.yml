@@ -1,0 +1,205 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # auto-release.yml dispatches against the target tag. Manual runs must also select that tag as ref.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v0.4.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: excamera-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish Windows x64
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Require workflow ref to match target release tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          $tag = $env:INPUT_TAG
+          if (-not $tag) { $tag = $env:WORKFLOW_REF -replace '^refs/tags/', '' }
+          if ($env:WORKFLOW_REF -cne "refs/tags/$tag") {
+            throw "Release workflow must run on the target tag ref; workflow ref is '$env:WORKFLOW_REF' and target tag is '$tag'."
+          }
+
+      - name: Check out tagged source and full history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Validate tag and derive build identity
+        id: release
+        shell: pwsh
+        run: python tools/release.py prepare
+
+      - name: Check generated compatibility tables
+        shell: pwsh
+        run: python tools/check_generated.py
+
+      - name: Run Python unit tests
+        shell: pwsh
+        run: python -m unittest discover -s tools/tests -v
+
+      - name: Run C++ header unit tests
+        shell: pwsh
+        run: python tools/run_cpp_tests.py
+
+      - name: Check out the pinned Khronos OpenXR SDK
+        uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/OpenXR-SDK
+          ref: release-1.1.43
+          path: openxr-sdk
+          persist-credentials: false
+
+      - name: Build the OpenXR loader and verify the headset preview
+        shell: pwsh
+        run: |
+          cmake -S openxr-sdk -B openxr-sdk/build -G "Visual Studio 17 2022" -A x64 -DDYNAMIC_LOADER=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build openxr-sdk/build --config Release --target openxr_loader
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python build.py --openxr-sdk openxr-sdk --package --wx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/release.py verify --openxr
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path build/openxr | Out-Null
+          foreach ($name in @('ExanimaFirstPerson.dll', 'ExCamera.exe', 'openxr_loader.dll', 'LICENSE-OpenXR.txt', 'ExCamera-${{ steps.release.outputs.version }}-openxr.zip')) {
+            Move-Item -LiteralPath (Join-Path build $name) -Destination build/openxr
+          }
+
+      - name: Build and verify standalone package (minimal.zip)
+        shell: pwsh
+        run: |
+          python build.py --package --wx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/release.py verify
+
+      - name: Build and verify launcher-free EMTK plugin package (emtk.zip)
+        shell: pwsh
+        run: |
+          python build.py --emtk --package --wx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/release.py verify --emtk
+
+      - name: Set up Rust nightly for clean EMTK framework build
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Check out pinned upstream ExanimaModding/Toolkit source
+        uses: actions/checkout@v4
+        with:
+          repository: ExanimaModding/Toolkit
+          ref: b422845374d579e155dd4a07d85b5ebc0f779650
+          path: toolkit-src
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Compile, inspect, and package native-only EMTK framework from source
+        shell: pwsh
+        run: |
+          python tools/package_emtk_framework.py toolkit-src build/framework
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sums = @()
+          foreach ($file in @(
+            (Get-Item "${{ steps.release.outputs.asset }}"),
+            (Get-Item "${{ steps.release.outputs.emtk_asset }}"),
+            (Get-Item "${{ steps.release.outputs.openxr_asset }}"),
+            (Get-Item "build/framework/EMTK-native-b422845-win64.zip")
+          )) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$hash  $($file.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $PWD 'build/SHA256SUMS.txt'), $sums, [System.Text.Encoding]::ASCII)
+
+      - name: Attest CI-built binaries and verified release archives
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            build/ExanimaFirstPerson.dll
+            build/ExCamera.exe
+            ${{ steps.release.outputs.asset }}
+            build/emtk/ExanimaFirstPerson.dll
+            ${{ steps.release.outputs.emtk_asset }}
+            build/openxr/ExanimaFirstPerson.dll
+            build/openxr/ExCamera.exe
+            build/openxr/openxr_loader.dll
+            ${{ steps.release.outputs.openxr_asset }}
+            build/framework/EMTK-native-b422845-win64/install/emtk_launcher.exe
+            build/framework/EMTK-native-b422845-win64/install/emtk_framework.dll
+            build/framework/EMTK-native-b422845-win64.zip
+
+      - name: Generate commit-based release notes
+        shell: pwsh
+        run: python tools/release.py notes
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          path: |
+            ${{ steps.release.outputs.asset }}
+            ${{ steps.release.outputs.emtk_asset }}
+            ${{ steps.release.outputs.openxr_asset }}
+            build/framework/EMTK-native-b422845-win64.zip
+            build/SHA256SUMS.txt
+          name: ExCamera-release
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish tagged release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_ASSET: ${{ steps.release.outputs.asset }}
+          RELEASE_EMTK_ASSET: ${{ steps.release.outputs.emtk_asset }}
+          RELEASE_OPENXR_ASSET: ${{ steps.release.outputs.openxr_asset }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          $remoteCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs/tags/$env:RELEASE_TAG" --jq '.sha'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($remoteCommit -cne $env:RELEASE_COMMIT) {
+            throw "Remote release tag no longer matches the built commit; publication stopped."
+          }
+          $arguments = @(
+            'release', 'create', $env:RELEASE_TAG,
+            $env:RELEASE_ASSET,
+            $env:RELEASE_EMTK_ASSET,
+            $env:RELEASE_OPENXR_ASSET,
+            'build/framework/EMTK-native-b422845-win64.zip',
+            'build/SHA256SUMS.txt',
+            '--repo', $env:GITHUB_REPOSITORY,
+            '--verify-tag',
+            '--title', "ExCamera $env:RELEASE_TAG",
+            '--notes-file', 'build/release-notes.md'
+          )
+          if ($env:RELEASE_TAG.Contains('-')) { $arguments += '--prerelease' }
+          gh @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,896 @@
+diff --git a/emtk_framework/src/internal/utils/rpk_intercept.rs b/emtk_framework/src/internal/utils/rpk_intercept.rs
+index 87d20e5..4e8c2e2 100644
+--- a/emtk_framework/src/internal/utils/rpk_intercept.rs
++++ b/emtk_framework/src/internal/utils/rpk_intercept.rs
+@@ -1,12 +1,15 @@
+ use std::{
+-	collections::{BTreeMap, HashSet},
++	collections::{BTreeMap, HashMap, HashSet},
+ 	ffi::{CString, c_void},
+ 	fs,
+ 	io::{Cursor, Read},
+ 	mem,
+ 	path::PathBuf,
+ 	ptr,
+-	sync::{LazyLock, Mutex},
++	sync::{
++		LazyLock, Mutex,
++		atomic::{AtomicBool, Ordering},
++	},
+ };
+ 
+ use detours_sys::{DetourAttach, DetourTransactionBegin, DetourTransactionCommit};
+@@ -55,14 +58,127 @@ static mut O_READ_FILE: *mut c_void = 0 as _;
+ 
+ pub unsafe fn register_hooks() {
+ 	unsafe {
+-		O_READ_FILE = ReadFile as *mut c_void;
++		let kernel32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
++		O_READ_FILE = GetProcAddress(kernel32, b"ReadFile\0".as_ptr());
++		O_CREATE_FILE_W = GetProcAddress(kernel32, b"CreateFileW\0".as_ptr());
++		O_CREATE_FILE_A = GetProcAddress(kernel32, b"CreateFileA\0".as_ptr());
++		O_CLOSE_HANDLE = GetProcAddress(kernel32, b"CloseHandle\0".as_ptr());
++		if O_READ_FILE.is_null() || O_CREATE_FILE_W.is_null() || O_CREATE_FILE_A.is_null() || O_CLOSE_HANDLE.is_null() {
++			error!("kernel32 file functions not found; mod archives are not served");
++			return;
++		}
+ 
+ 		DetourTransactionBegin();
+ 		DetourAttach(&raw mut O_READ_FILE, read_file as _);
++		DetourAttach(&raw mut O_CREATE_FILE_W, create_file_w as _);
++		DetourAttach(&raw mut O_CREATE_FILE_A, create_file_a as _);
++		DetourAttach(&raw mut O_CLOSE_HANDLE, close_handle as _);
+ 		DetourTransactionCommit();
+ 	}
+ }
+ 
++/// Open handles of .rpk archives with the archive's final path, recorded when the file is opened, so a read never
++/// asks Windows for its handle's name (that was a system call on every read of every file the game made).
++static RPK_HANDLES: LazyLock<Mutex<HashMap<usize, PathBuf>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
++static RPK_ANY: AtomicBool = AtomicBool::new(false);
++
++static mut O_CREATE_FILE_W: *mut c_void = 0 as _;
++static mut O_CREATE_FILE_A: *mut c_void = 0 as _;
++static mut O_CLOSE_HANDLE: *mut c_void = 0 as _;
++
++type TCreateFileW =
++	unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> *mut c_void;
++type TCreateFileA =
++	unsafe extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> *mut c_void;
++type TCloseHandle = unsafe extern "system" fn(*mut c_void) -> i32;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++	fn GetModuleHandleA(name: *const u8) -> *mut c_void;
++	fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
++	fn GetFinalPathNameByHandleW(file: *mut c_void, path: *mut u16, len: u32, flags: u32) -> u32;
++}
++
++/// Whether a NUL-terminated file name ends in ".rpk" (any case).
++unsafe fn ends_with_rpk<T: Copy + Into<u32>>(name: *const T) -> bool {
++	if name.is_null() {
++		return false;
++	}
++	let mut len = 0usize;
++	while len < 32768 && unsafe { (*name.add(len)).into() } != 0 {
++		len += 1;
++	}
++	if len < 4 {
++		return false;
++	}
++	let c = |i: usize| unsafe { (*name.add(len - 4 + i)).into() };
++	c(0) == '.' as u32 && (c(1) | 0x20) == 'r' as u32 && (c(2) | 0x20) == 'p' as u32 && (c(3) | 0x20) == 'k' as u32
++}
++
++fn remember(handle: *mut c_void) {
++	let mut buffer = vec![0u16; 1024];
++	let len = unsafe { GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0) } as usize;
++	if len == 0 || len >= buffer.len() {
++		return;
++	}
++	let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
++	if let Ok(mut handles) = RPK_HANDLES.lock() {
++		handles.insert(handle as usize, path);
++		RPK_ANY.store(true, Ordering::Release);
++	}
++}
++
++fn rpk_path(handle: usize) -> Option<PathBuf> {
++	if !RPK_ANY.load(Ordering::Acquire) {
++		return None;
++	}
++	RPK_HANDLES.lock().ok()?.get(&handle).cloned()
++}
++
++unsafe extern "system" fn create_file_w(
++	name: *const u16,
++	access: u32,
++	share: u32,
++	security: *mut c_void,
++	disposition: u32,
++	flags: u32,
++	template: *mut c_void,
++) -> *mut c_void {
++	let original: TCreateFileW = unsafe { mem::transmute(O_CREATE_FILE_W) };
++	let handle = unsafe { original(name, access, share, security, disposition, flags, template) };
++	if handle as isize != -1 && unsafe { ends_with_rpk(name) } {
++		remember(handle);
++	}
++	handle
++}
++
++unsafe extern "system" fn create_file_a(
++	name: *const u8,
++	access: u32,
++	share: u32,
++	security: *mut c_void,
++	disposition: u32,
++	flags: u32,
++	template: *mut c_void,
++) -> *mut c_void {
++	let original: TCreateFileA = unsafe { mem::transmute(O_CREATE_FILE_A) };
++	let handle = unsafe { original(name, access, share, security, disposition, flags, template) };
++	if handle as isize != -1 && unsafe { ends_with_rpk(name) } {
++		remember(handle);
++	}
++	handle
++}
++
++unsafe extern "system" fn close_handle(handle: *mut c_void) -> i32 {
++	if RPK_ANY.load(Ordering::Acquire) {
++		if let Ok(mut handles) = RPK_HANDLES.lock() {
++			handles.remove(&(handle as usize));
++		}
++	}
++	let original: TCloseHandle = unsafe { mem::transmute(O_CLOSE_HANDLE) };
++	unsafe { original(handle) }
++}
++
+ type TReadFile = unsafe extern "system" fn(
+ 	h_file: HANDLE,
+ 	lp_buffer: LPVOID,
+@@ -71,7 +187,7 @@ type TReadFile = unsafe extern "system" fn(
+ 	lp_overlapped: LPOVERLAPPED,
+ ) -> BOOL;
+ 
+-unsafe fn read_file(
++unsafe extern "system" fn read_file(
+ 	h_file: HANDLE,
+ 	lp_buffer: LPVOID,
+ 	n_number_of_bytes_to_read: DWORD,
+@@ -82,25 +198,9 @@ unsafe fn read_file(
+ 		LazyLock::new(|| unsafe { mem::transmute(O_READ_FILE) });
+ 
+ 	'try_proxy_file: {
+-		// Get the file name from the handle.
+-		let file_name: PathBuf = {
+-			let mut file_name = vec![0u8; MAX_PATH];
+-			let len = unsafe {
+-				GetFinalPathNameByHandleA(
+-					h_file,
+-					file_name.as_mut_ptr() as *mut i8,
+-					MAX_PATH as u32,
+-					0,
+-				)
+-			};
+-			file_name.truncate(len as usize);
+-			let Ok(file_name) = CString::new(file_name) else {
+-				break 'try_proxy_file;
+-			};
+-			let Ok(file_name) = file_name.to_str() else {
+-				break 'try_proxy_file;
+-			};
+-			PathBuf::from(file_name.to_string())
++		// Only handles recorded as .rpk archives when they were opened are served here.
++		let Some(file_name) = rpk_path(h_file as usize) else {
++			break 'try_proxy_file;
+ 		};
+ 
+ 		if file_name.extension().is_none_or(|ext| ext != "rpk") {
+@@ -297,87 +397,81 @@ unsafe fn read_file(
+ 			let buffer = buffer.into_iter().flatten().collect::<Vec<_>>();
+ 
+ 			unsafe {
+-				ptr::copy_nonoverlapping(buffer.as_ptr(), lp_buffer as _, buffer.len() as _);
+-				*lp_number_of_bytes_read = buffer.len() as u32;
++				let copied = buffer.len().min(n_number_of_bytes_to_read as usize);
++				ptr::copy_nonoverlapping(buffer.as_ptr(), lp_buffer as _, copied);
++				if !lp_number_of_bytes_read.is_null() {
++					*lp_number_of_bytes_read = copied as u32;
++				}
+ 
+-				SetFilePointer(h_file, buffer.len() as i32, ptr::null_mut(), FILE_CURRENT);
++				SetFilePointer(h_file, copied as i32, ptr::null_mut(), FILE_CURRENT);
+ 			}
+ 
+ 			return 1;
+ 		} else if packages.contains_key(&file_name) {
+-			// [Asset Data]
++			// [Asset Data] A read may start anywhere inside an entry and run on into the next ones. Each part is served
++			// from the same position within the original entry, or within the mod's file, and the file pointer ends
++			// where a plain read would leave it, so the game's sequential and partial reads see the archive it expects.
+ 			let state = packages.get(&file_name).expect("Failed to get file state");
+-
+-			// Deduct the table header size from the requested offset.
+-			let requested_offset = requested_offset - state.intercepted_end_of_table;
+-
+-			// Find the entry that matches the requested offset.
+-			let intercepted_entry = state.entries.iter().find(|entry| {
+-				let range =
+-					entry.intercepted_offset..entry.intercepted_offset + entry.intercepted_size;
+-				range.contains(&(requested_offset as u32))
+-			});
+-
+-			if let Some(entry) = intercepted_entry {
+-				if entry.is_foreign || entry.is_modified {
+-					let Some(file_name_without_ext) = file_name.file_stem() else {
+-						break 'try_proxy_file;
+-					};
+-					let mod_entries = MOD_ENTRIES
+-						.get()
+-						.unwrap()
+-						.get(&file_name_without_ext.display().to_string())
+-						.unwrap();
+-					let file_path = mod_entries.get(&entry.asset_name).unwrap();
+-
+-					let mut file = fs::File::open(file_path).unwrap();
+-					let mut buffer = vec![0u8; entry.intercepted_size as usize];
+-					file.read_exact(&mut buffer).unwrap();
+-
+-					unsafe {
+-						ptr::copy_nonoverlapping(
+-							buffer.as_ptr(),
+-							lp_buffer as _,
+-							buffer.len() as _,
+-						);
+-						*lp_number_of_bytes_read = buffer.len() as u32;
++			let start = if lp_overlapped.is_null() {
++				requested_offset as u64
++			} else {
++				overlapped_offset(lp_overlapped)
++			};
++			let table_end = state.intercepted_end_of_table as u64;
++			if start < table_end {
++				break 'try_proxy_file;
++			}
++			let wanted = n_number_of_bytes_to_read as usize;
++			let out = lp_buffer as *mut u8;
++			let mut done = 0usize;
++			let mut failed = false;
++			while done < wanted {
++				let at = start + done as u64 - table_end;
++				let Some(entry) = state.entries.iter().find(|e| {
++					(e.intercepted_offset as u64) <= at
++						&& at < e.intercepted_offset as u64 + e.intercepted_size as u64
++				}) else {
++					break;
++				};
++				let within = at - entry.intercepted_offset as u64;
++				let take = (wanted - done).min((entry.intercepted_size as u64 - within) as usize);
++				let part = unsafe { std::slice::from_raw_parts_mut(out.add(done), take) };
++				let got = if entry.is_foreign || entry.is_modified {
++					read_mod_file(&file_name, &entry.asset_name, within, part)
++				} else {
++					let from = entry.original_offset as u64 + state.original_end_of_table as u64 + within;
++					unsafe { read_original(*READ_FILE, h_file, from, part) }
++				};
++				match got {
++					Some(n) => {
++						done += n;
++						if n < take {
++							break;
++						}
++					}
++					None => {
++						failed = true;
++						break;
+ 					}
+-					return 1;
+ 				}
+-
+-				unsafe {
+-					// Set the file pointer to the start of the original entry.
+-					SetFilePointer(
+-						h_file,
+-						entry.original_offset as i32 + state.original_end_of_table as i32,
+-						ptr::null_mut(),
+-						FILE_BEGIN,
+-					);
+-
+-					// Read the original entry.
+-					let result = READ_FILE(
+-						h_file,
+-						lp_buffer,
+-						n_number_of_bytes_to_read,
+-						lp_number_of_bytes_read,
+-						lp_overlapped,
+-					);
+-
+-					// Set the file pointer to where exanima expects it to be.
+-					// This is intercepted offset + intercepted size.
+-					SetFilePointer(
+-						h_file,
+-						(requested_offset + n_number_of_bytes_to_read) as _,
+-						ptr::null_mut(),
+-						FILE_BEGIN,
+-					);
+-
+-					// Return the result of the ReadFile call.
+-					return result;
++			}
++			if failed && done == 0 {
++				error!("Could not serve {} bytes at {} of {}", wanted, start, file_name.display());
++				return 0;
++			}
++			unsafe {
++				if !lp_number_of_bytes_read.is_null() {
++					*lp_number_of_bytes_read = done as u32;
++				}
++				if lp_overlapped.is_null() {
++					let end = start + done as u64;
++					let mut high = (end >> 32) as i32;
++					SetFilePointer(h_file, end as u32 as i32, &mut high, FILE_BEGIN);
++				} else {
++					complete_overlapped(lp_overlapped, done);
+ 				}
+-			} else {
+-				panic!("Failed to find matching intercepted entry for offset: {requested_offset}");
+ 			}
++			return 1;
+ 		}
+ 	}
+ 
+@@ -391,3 +485,48 @@ unsafe fn read_file(
+ 		)
+ 	}
+ }
++
++/// The offset an OVERLAPPED read names.
++fn overlapped_offset(o: LPOVERLAPPED) -> u64 {
++	let s = unsafe { *(*o).u.s() };
++	s.Offset as u64 | ((s.OffsetHigh as u64) << 32)
++}
++
++/// Marks an OVERLAPPED read as finished with `done` bytes (the handles the game reads are synchronous).
++unsafe fn complete_overlapped(o: LPOVERLAPPED, done: usize) {
++	unsafe {
++		(*o).Internal = 0;
++		(*o).InternalHigh = done;
++	}
++}
++
++/// Reads part of an unchanged entry from the original archive at `from`.
++unsafe fn read_original(read: TReadFile, h_file: HANDLE, from: u64, out: &mut [u8]) -> Option<usize> {
++	unsafe {
++		let mut high = (from >> 32) as i32;
++		SetFilePointer(h_file, from as u32 as i32, &mut high, FILE_BEGIN);
++		let mut got: DWORD = 0;
++		if read(h_file, out.as_mut_ptr() as _, out.len() as DWORD, &mut got, ptr::null_mut()) == 0 {
++			return None;
++		}
++		Some(got as usize)
++	}
++}
++
++/// Reads part of a mod's replacement or added file, `within` bytes from its start.
++fn read_mod_file(package: &std::path::Path, name: &str, within: u64, out: &mut [u8]) -> Option<usize> {
++	use std::io::{Seek, SeekFrom};
++	let stem = package.file_stem()?.to_string_lossy().into_owned();
++	let path = MOD_ENTRIES.get()?.get(&stem)?.get(name)?;
++	let mut file = fs::File::open(path).ok()?;
++	file.seek(SeekFrom::Start(within)).ok()?;
++	let mut done = 0;
++	while done < out.len() {
++		match file.read(&mut out[done..]) {
++			Ok(0) => break,
++			Ok(n) => done += n,
++			Err(_) => return None,
++		}
++	}
++	Some(done)
++}
+diff --git a/emtk_framework/src/lib.rs b/emtk_framework/src/lib.rs
+index 065f342..af49ef9 100644
+--- a/emtk_framework/src/lib.rs
++++ b/emtk_framework/src/lib.rs
+@@ -47,7 +47,7 @@ static TRACING_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = On
+ static mut ORIGINAL_START: *mut c_void = 0 as _;
+ 
+ #[unsafe(no_mangle)]
+-unsafe extern "stdcall" fn DllMain(
++unsafe extern "system" fn DllMain(
+ 	_hinst_dll: HINSTANCE,
+ 	fwd_reason: DWORD,
+ 	_lpv_reserved: LPVOID,
+@@ -58,7 +58,10 @@ unsafe extern "stdcall" fn DllMain(
+ 		}
+ 
+ 		if fwd_reason == DLL_PROCESS_ATTACH {
+-			AllocConsole();
++			// The log console opens only on request (EMTK_CONSOLE=1); the log file is always written.
++			if env::var_os("EMTK_CONSOLE").is_some_and(|v| v == "1") {
++				AllocConsole();
++			}
+ 
+ 			let mut lock = io::stdout().lock();
+ 			let _ = writeln!(lock, "DllMain Loaded");
+@@ -87,7 +90,8 @@ unsafe extern "C" fn main() {
+ 	tracing_tracy::client::Client::start();
+ 
+ 	let maybe_data_dir = emtk_core::data_dir();
+-	ansi_term::enable_ansi_support().unwrap();
++	// Without a console there is nothing to colour.
++	_ = ansi_term::enable_ansi_support();
+ 	let subscriber = tracing_subscriber::registry().with(fmt::layer().with_filter(env_filter()));
+ 
+ 	#[cfg(debug_assertions)]
+@@ -126,7 +130,7 @@ unsafe extern "C" fn main() {
+ 	file.read_to_string(&mut buffer)
+ 		.map_err(|e| error!("{}", e))
+ 		.expect("load order contents must be valid UTF-8");
+-	let load_order: Vec<_> = toml::from_str::<profile::LoadOrder>(&buffer)
++	let mut load_order: Vec<_> = toml::from_str::<profile::LoadOrder>(&buffer)
+ 		.expect("load order contents must be valid toml and structure")
+ 		.into_iter()
+ 		.filter(|(id, entry)| {
+@@ -148,6 +152,9 @@ unsafe extern "C" fn main() {
+ 			true
+ 		})
+ 		.collect();
++	// Use the profile's priority order for both asset precedence and native startup.
++	load_order.sort_by(|(a_id, a), (b_id, b)|
++		a.priority.cmp(&b.priority).then_with(|| a_id.to_string().cmp(&b_id.to_string())));
+ 
+ 	let native_packages: Vec<_> = cwd
+ 		.read_dir()
+@@ -202,23 +209,10 @@ unsafe extern "C" fn main() {
+ 		}
+ 	};
+ 
+-	// TODO: port plugin configs to emtk_core::plugin::Manifest
+-	// gui::inject_gui();
+-
+-	// let plugin_configs = match read_plugin_configs() {
+-	// 	Ok(configs) => configs,
+-	// 	Err(e) => {
+-	// 		error!("Failed to load plugin configs: {:?}", e);
+-	// 		return;
+-	// 	}
+-	// };
+-
+-	// for config in plugin_configs {
+-	// 	let result = plugins::load_plugin(config);
+-	// 	if let Err(e) = result {
+-	// 		error!("Failed to load plugin: {:?}", e);
+-	// 	}
+-	// }
++	// Assets and native logic follow the same validated, enabled profile entries.
++	// This executes outside DllMain, before the original game entry point.
++	let game_dir = internal::utils::get_game_dir();
++	plugins::load_profile_plugins(&game_dir, LOAD_ORDER.get().unwrap());
+ 
+ 	info!("Running Original Program Entrypoint");
+ 
+diff --git a/emtk_framework/src/plugins/manager.rs b/emtk_framework/src/plugins/manager.rs
+index 77d4e6f..1e599b5 100644
+--- a/emtk_framework/src/plugins/manager.rs
++++ b/emtk_framework/src/plugins/manager.rs
+@@ -84,8 +84,8 @@ impl PluginState {
+ 				enabled: false,
+ 				info,
+ 				lib,
+-				enable: enable.expect("Plugin does not have an enable function"),
+-				disable: disable.expect("Plugin does not have a disable function"),
++				enable: enable.ok_or_else(|| anyhow::anyhow!("Plugin does not have an enable function"))?,
++				disable: disable.ok_or_else(|| anyhow::anyhow!("Plugin does not have a disable function"))?,
+ 
+ 				send_message,
+ 
+diff --git a/emtk_framework/src/plugins/mod.rs b/emtk_framework/src/plugins/mod.rs
+index 6cb88b2..812e165 100644
+--- a/emtk_framework/src/plugins/mod.rs
++++ b/emtk_framework/src/plugins/mod.rs
+@@ -1,7 +1,10 @@
+ pub(crate) mod manager;
+ mod parser;
+ 
+-use std::{path::PathBuf, result::Result::Ok};
++use std::{
++	path::{Path, PathBuf},
++	result::Result::Ok,
++};
+ 
+ use anyhow::*;
+ use emtk_framework_types::config;
+@@ -10,6 +13,46 @@ use tracing::{error, info};
+ 
+ use crate::internal::utils::get_game_dir;
+ 
++/// Load native plugins only for mods enabled in the active profile, in profile priority order.
++/// Asset-only mods (no `config.toml`) are skipped cleanly, and a single plugin failure never
++/// blocks subsequent mods or the game entry point.
++pub fn load_profile_plugins(
++	game_dir: &Path,
++	order: &[(emtk_core::plugin::Id, emtk_core::profile::LoadOrderEntry)],
++) {
++	for (id, entry) in order {
++		if !entry.enabled {
++			continue;
++		}
++		if let Err(e) = load_profile_plugin(game_dir, id) {
++			error!("Native startup failed for {}: {:#}", id, e);
++		}
++	}
++}
++
++fn load_profile_plugin(game_dir: &Path, id: &emtk_core::plugin::Id) -> Result<()> {
++	let directory = game_dir.join(id.plugin_dir());
++	let config_path = directory.join("config.toml");
++	if !config_path.exists() {
++		return Ok(());
++	}
++	let root = game_dir.join(emtk_core::Instance::MODS_DIR).canonicalize()?;
++	let directory = directory.canonicalize()?;
++	ensure!(directory.starts_with(&root), "Plugin folder is outside mods");
++	let config = parser::parse_plugin_config(&std::fs::read_to_string(config_path)?)?;
++	ensure!(
++		config.plugin.id.eq_ignore_ascii_case(&id.to_string()),
++		"Config ID differs from the enabled profile entry"
++	);
++	if !config.plugin.enabled || config.plugin.executable.is_none() {
++		return Ok(());
++	}
++	load_plugin(config::PluginInfo {
++		config,
++		path: directory.to_string_lossy().into_owned(),
++	})
++}
++
+ pub fn load_plugin(info: config::PluginInfo) -> Result<()> {
+ 	info!(
+ 		"Loading Plugin: {} ({})",
+@@ -24,7 +67,7 @@ pub fn load_plugin(info: config::PluginInfo) -> Result<()> {
+ 	unsafe {
+ 		let executable = info.config.plugin.executable.as_ref().unwrap();
+ 		let dll_path = PathBuf::from(&info.path).join(executable);
+-		let dll_path = dll_path.clean();
++		let dll_path = dll_path.clean().canonicalize()?;
+ 
+ 		// Security: Make sure the dll path is in the current mod folder.
+ 		if !dll_path.starts_with(&info.path) {
+@@ -38,8 +81,11 @@ pub fn load_plugin(info: config::PluginInfo) -> Result<()> {
+ 
+ 		if let Some(state) = state {
+ 			if info.config.plugin.enabled {
+-				let reader = state.read().unwrap();
+-				(reader.enable)();
++				let mut writer = state.write().unwrap();
++				writer.loaded = true;
++				writer.enabled = (writer.enable)();
++				ensure!(writer.enabled, "Plugin enable() declined activation");
++				info!("Native plugin enabled: {}", info.config.plugin.id);
+ 			}
+ 
+ 			Ok(())
+diff --git a/emtk_launcher/src/gui/buffer/instance.rs b/emtk_launcher/src/gui/buffer/instance.rs
+index a88f26a..09aadd1 100644
+--- a/emtk_launcher/src/gui/buffer/instance.rs
++++ b/emtk_launcher/src/gui/buffer/instance.rs
+@@ -12,8 +12,8 @@ use iced::{
+ 	advanced::widget as iced_widget,
+ 	widget::{
+ 		Button, Space, Text, center_x, checkbox, column, horizontal_rule, horizontal_space,
+-		markdown, pick_list, responsive, row, rule, scrollable, text, text_editor, text_input,
+-		vertical_rule,
++		markdown, pick_list, responsive, row, rule, scrollable, slider, text, text_editor,
++		text_input, vertical_rule,
+ 	},
+ };
+ use iced_drop::zones_on_point;
+@@ -27,6 +27,9 @@ use crate::gui::{
+ 	widget::{button, container, icon, tooltip},
+ };
+ 
++#[path = "plugin_settings_view.rs"]
++mod plugin_settings_view;
++
+ /// Width of the markdown content.
+ const MD_WIDTH: f32 = 896.;
+ 
+@@ -338,7 +341,7 @@ pub enum Message {
+ 	PluginReadMarkdown(MarkdownKind),
+ 	PluginReadSettings,
+ 	PluginSaveMarkdown,
+-	PluginSettingsChanged(toml::Value),
++	PluginWidgetEdited(plugin_settings_view::WidgetEdit),
+ 	PluginSettingsLoaded(Option<plugin::Settings>),
+ 	ProfileChanged(emtk_core::Profile),
+ 	ProfileDeleted,
+@@ -755,7 +758,7 @@ impl Instance {
+ 					}));
+ 				}
+ 			}
+-			Message::PluginSettingsChanged(value) => {}
++			Message::PluginWidgetEdited(edit) => return self.handle_widget_edit(edit),
+ 			Message::PluginSettingsLoaded(value) => {
+ 				self.plugin = Plugin::Settings(value);
+ 				self.markdown_kind = None;
+@@ -1320,44 +1323,7 @@ impl Instance {
+ 
+ 	#[instrument(level = "trace")]
+ 	fn plugin_settings(&self) -> Element<'_, Message> {
+-		let settings: Element<_> = if let Plugin::Settings(maybe_settings) = &self.plugin
+-			&& let Some(settings) = maybe_settings
+-		{
+-			dbg!(&settings);
+-			Space::new(Fill, Fill).into()
+-			// self.view_toml(settings.clone())
+-		} else {
+-			Space::new(Fill, Fill).into()
+-		};
+-
+-		let info: Element<_> = if let Some(row_index) = self.table.focus_row
+-			&& let Some(Row { plugin_id, .. }) = self.table.rows.get(row_index)
+-		{
+-			button(
+-				row![
+-					icon::square_arrow_out_up_right().center(),
+-					text("Open plugin directory")
+-				]
+-				.align_y(Alignment::Center)
+-				.spacing(6),
+-			)
+-			.on_press(Message::PluginDirectoryOpened(
+-				self.inner.path().join(plugin_id.plugin_dir()),
+-			))
+-			.into()
+-		} else {
+-			Space::new(Fill, Fill).into()
+-		};
+-
+-		column![
+-			horizontal_rule(1),
+-			self.plugin_controls(),
+-			horizontal_rule(1),
+-			container(settings).width(Fill).height(Fill),
+-			horizontal_rule(1),
+-			container(info).width(Fill).height(Fill)
+-		]
+-		.into()
++		self.render_plugin_settings()
+ 	}
+ 
+ 	#[instrument(level = "trace")]
+diff --git a/emtk_launcher/src/gui/buffer/plugin_settings_view.rs b/emtk_launcher/src/gui/buffer/plugin_settings_view.rs
+new file mode 100644
+index 0000000..10818cb
+--- /dev/null
++++ b/emtk_launcher/src/gui/buffer/plugin_settings_view.rs
+@@ -0,0 +1,227 @@
++use emtk_core::{Error, TomlError, plugin};
++use iced::{
++	Alignment, Border, Element, Fill, Length, Shadow, Task, Theme,
++	widget::{
++		Space, center_x, checkbox, column, horizontal_rule, pick_list, responsive, row,
++		scrollable, slider, text, text_input,
++	},
++};
++use tokio::fs;
++use tracing::{error, info};
++
++use super::{Action, Instance, MD_WIDTH, Message, Plugin, Row};
++use crate::gui::widget::{button, container, icon};
++
++#[derive(Debug, Clone)]
++pub enum WidgetEdit {
++	Bool(usize, bool),
++	Float(usize, f64),
++	Int(usize, i64),
++	Text(usize, String),
++}
++
++impl Instance {
++	pub(super) fn handle_widget_edit(&mut self, edit: WidgetEdit) -> Action {
++		let Some(settings) = (match &mut self.plugin {
++			Plugin::Settings(Some(s)) => Some(s),
++			_ => None,
++		}) else {
++			return Action::None;
++		};
++		match edit {
++			WidgetEdit::Bool(idx, val) => {
++				if let Some(plugin::Widget::Checkbox(cb)) = settings.widgets.get_mut(idx) {
++					cb.value = val;
++				}
++			}
++			WidgetEdit::Float(idx, val) => {
++				if let Some(plugin::Widget::Slider(sl)) = settings.widgets.get_mut(idx) {
++					sl.value = val;
++				}
++			}
++			WidgetEdit::Int(idx, val) => match settings.widgets.get_mut(idx) {
++				Some(plugin::Widget::Dropdown(dd)) => dd.value = val,
++				Some(plugin::Widget::Radio(rd)) => rd.value = val,
++				_ => {}
++			},
++			WidgetEdit::Text(idx, val) => {
++				if let Some(plugin::Widget::TextInput(ti)) = settings.widgets.get_mut(idx) {
++					ti.value = val;
++				}
++			}
++		}
++		let Ok(buffer) = toml::to_string(settings)
++			.map_err(TomlError::from)
++			.map_err(Error::msg("failed to serialize plugin settings to TOML"))
++			.map_err(|e| error!("{}", e))
++		else {
++			return Action::None;
++		};
++		let instance_path = self.inner.path().clone();
++		Action::Task(self.plugin_task(move |Row { plugin_id, .. }| {
++			let file_path = instance_path.join(plugin_id.settings_file());
++			Task::future(async move {
++				fs::write(file_path, buffer)
++					.await
++					.map(|_| info!("saved plugin settings.toml"))
++					.map_err(|e| error!("failed to write plugin settings.toml: {}", e))
++			})
++			.discard()
++		}))
++	}
++
++	pub(super) fn render_plugin_settings(&self) -> Element<'_, Message> {
++		responsive(move |size| {
++			let mut items: Vec<Element<'_, Message>> = Vec::new();
++			if let Plugin::Settings(Some(settings)) = &self.plugin
++				&& !settings.widgets.is_empty()
++			{
++				for (idx, widget) in settings.widgets.iter().enumerate() {
++					items.push(render_widget(idx, widget));
++				}
++			} else {
++				items.push(text("No launcher settings available for this plugin.").size(14).into());
++			}
++
++			if let Some(row_index) = self.table.focus_row
++				&& let Some(Row { plugin_id, .. }) = self.table.rows.get(row_index)
++			{
++				items.push(horizontal_rule(1).into());
++				items.push(
++					button(
++						row![
++							icon::square_arrow_out_up_right().center(),
++							text("Open plugin directory")
++						]
++						.align_y(Alignment::Center)
++						.spacing(6),
++					)
++					.on_press(Message::PluginDirectoryOpened(
++						self.inner.path().join(plugin_id.plugin_dir()),
++					))
++					.into(),
++				);
++			}
++
++			let body = scrollable(container(column(items).spacing(16)).padding(32))
++				.width(Fill)
++				.height(Fill);
++
++			let card = center_x(
++				container(
++					column![self.plugin_controls(), horizontal_rule(1), body].width(
++						if size.width > MD_WIDTH {
++							Length::Fixed(MD_WIDTH)
++						} else {
++							Fill
++						},
++					),
++				)
++				.style(move |theme: &Theme| {
++					if size.width > MD_WIDTH {
++						container::Style {
++							background: Some(theme.palette().background.into()),
++							shadow: Shadow::default(),
++							border: Border {
++								color: theme.extended_palette().background.strong.color,
++								width: 1.,
++								..Border::default()
++							},
++							..container::bordered_box(theme)
++						}
++					} else {
++						container::Style::default()
++					}
++				}),
++			);
++			if size.width > MD_WIDTH {
++				card.into()
++			} else {
++				column![horizontal_rule(1), card].into()
++			}
++		})
++		.into()
++	}
++}
++
++fn render_about<'a>(about: &'a Option<String>) -> Element<'a, Message> {
++	if let Some(desc) = about
++		&& !desc.is_empty()
++	{
++		text(desc)
++			.size(13)
++			.style(|theme: &Theme| text::Style {
++				color: Some(theme.extended_palette().background.strong.text.scale_alpha(0.75)),
++			})
++			.into()
++	} else {
++		Space::new(0, 0).into()
++	}
++}
++
++fn render_widget<'a>(idx: usize, widget: &'a plugin::Widget) -> Element<'a, Message> {
++	match widget {
++		plugin::Widget::Checkbox(cb) => column![
++			checkbox(&cb.label, cb.value)
++				.on_toggle(move |v| Message::PluginWidgetEdited(WidgetEdit::Bool(idx, v))),
++			render_about(&cb.about),
++		]
++		.spacing(4)
++		.into(),
++		plugin::Widget::TextInput(ti) => column![
++			text(&ti.label).size(15),
++			render_about(&ti.about),
++			text_input("", &ti.value)
++				.on_input(move |s| Message::PluginWidgetEdited(WidgetEdit::Text(idx, s)))
++				.width(220),
++		]
++		.spacing(4)
++		.into(),
++		plugin::Widget::Slider(sl) => column![
++			row![text(&sl.label).size(15), text(format!("{:.2}", sl.value)).size(14)].spacing(10),
++			render_about(&sl.about),
++			slider(sl.range[0]..=sl.range[1], sl.value, move |v| {
++				Message::PluginWidgetEdited(WidgetEdit::Float(idx, v))
++			})
++			.width(260),
++		]
++		.spacing(4)
++		.into(),
++		plugin::Widget::Dropdown(dd) => {
++			let labels: Vec<String> = dd.options.iter().map(|o| o.label.clone()).collect();
++			let selected = usize::try_from(dd.value)
++				.ok()
++				.and_then(|i| labels.get(i).cloned());
++			let labels_copy = labels.clone();
++			column![
++				text(&dd.label).size(15),
++				render_about(&dd.about),
++				pick_list(labels, selected, move |picked| {
++					let pos = labels_copy.iter().position(|x| x == &picked).unwrap_or(0) as i64;
++					Message::PluginWidgetEdited(WidgetEdit::Int(idx, pos))
++				})
++				.width(240),
++			]
++			.spacing(4)
++			.into()
++		}
++		plugin::Widget::Radio(rd) => {
++			let labels: Vec<String> = rd.options.iter().map(|o| o.label.clone()).collect();
++			let selected = usize::try_from(rd.value)
++				.ok()
++				.and_then(|i| labels.get(i).cloned());
++			let labels_copy = labels.clone();
++			column![
++				text(&rd.label).size(15),
++				render_about(&rd.about),
++				pick_list(labels, selected, move |picked| {
++					let pos = labels_copy.iter().position(|x| x == &picked).unwrap_or(0) as i64;
++					Message::PluginWidgetEdited(WidgetEdit::Int(idx, pos))
++				})
++				.width(240),
++			]
++			.spacing(4)
++			.into()
++		}
++	}
++}
